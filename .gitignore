@@ -1,0 +1,7 @@
+.env
+
+# IDE
+.idea/
+*.swp
+*.swo
+*~

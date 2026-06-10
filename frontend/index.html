@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>LangGraph 流式对话 | 支持取消中断</title>
+    <style>
+        body { font-family: monospace; margin: 20px; background: #f5f5f5; }
+        .container { max-width: 800px; margin: auto; background: white; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+        .chat-box { height: 400px; overflow-y: auto; padding: 20px; border-bottom: 1px solid #eee; }
+        .input-area { display: flex; padding: 20px; gap: 10px; }
+        input { flex: 1; padding: 10px; border: 1px solid #ddd; border-radius: 4px; }
+        button { padding: 10px 20px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        button.cancel { background: #dc3545; }
+        button.resume { background: #28a745; }
+        .message { margin: 10px 0; padding: 8px 12px; border-radius: 8px; }
+        .user { background: #e3f2fd; text-align: right; }
+        .assistant { background: #f1f1f1; }
+        .error { background: #ffe6e6; color: #d32f2f; }
+        .streaming { border-left: 3px solid #007bff; }
+        .status { font-size: 12px; color: #666; margin-top: 5px; }
+        button:disabled { opacity: 0.6; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="chat-box" id="chatMessages"></div>
+    <div class="input-area">
+        <input type="text" id="messageInput" placeholder="输入消息..." />
+        <button id="sendBtn">发送</button>
+        <button id="cancelBtn" class="cancel" disabled>取消</button>
+        <button id="resumeBtn" class="resume" disabled>恢复</button>
+    </div>
+</div>
+<script>
+    let currentThreadId = null;
+    let eventSource = null;
+    let isStreaming = false;
+    let currentAssistantMessage = null;
+
+    const chatBox = document.getElementById('chatMessages');
+    const messageInput = document.getElementById('messageInput');
+    const sendBtn = document.getElementById('sendBtn');
+    const cancelBtn = document.getElementById('cancelBtn');
+    const resumeBtn = document.getElementById('resumeBtn');
+
+    function addMessage(content, type, isPartial = false, id = null) {
+        const msgDiv = document.createElement('div');
+        if (id){
+            msgDiv.id = id;
+        }
+        msgDiv.className = `message ${type}`;
+        if (isPartial && type === 'assistant') {
+            msgDiv.classList.add('streaming');
+            currentAssistantMessage = msgDiv;
+        }
+        msgDiv.textContent = content;
+        chatBox.appendChild(msgDiv);
+        chatBox.scrollTop = chatBox.scrollHeight;
+        return msgDiv;
+    }
+
+    function mergeMessage(data){
+        const message_id = data.id;
+        const content = data.content;
+        const message_type = data.type;
+        const el = document.getElementById(message_id)
+        if (el){
+            el.textContent = content;
+        }else{
+            addMessage(content,message_type, false, message_id)
+        }
+    }
+
+    function updateLastMessage(content) {
+        if (currentAssistantMessage) {
+            currentAssistantMessage.textContent = content;
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+    }
+
+    function finalizeMessage(content) {
+        if (currentAssistantMessage) {
+            currentAssistantMessage.textContent = content;
+            currentAssistantMessage.classList.remove('streaming');
+            currentAssistantMessage = null;
+        }
+    }
+
+    async function startChat() {
+        const message = messageInput.value.trim();
+        if (!message) return;
+
+        // 生成 thread_id 用于会话跟踪
+        if (!currentThreadId) {
+            currentThreadId = 'thread_' + Date.now();
+        }
+
+        // 禁用发送按钮，开启取消按钮
+        sendBtn.disabled = true;
+        cancelBtn.disabled = false;
+        resumeBtn.disabled = true;
+        isStreaming = true;
+
+        addMessage(message, 'user');
+
+        try {
+            const response = await fetch('/chat/stream', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ thread_id: currentThreadId, message: message })
+            });
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let fullText = '';
+            let buffer = '';
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop();
+
+                for (const line of lines) {
+                    if (line.startsWith('data: ')) {
+                        const jsonStr = line.slice(6);
+                        try {
+                            const data = JSON.parse(jsonStr);
+                            if (data.event === "message"){
+                                mergeMessage(data.data);
+                                isStreaming = false;
+                                sendBtn.disabled = false;
+                                cancelBtn.disabled = true;
+                            }else if (data.type === 'token') {
+                                fullText += data.content;
+                                if (currentAssistantMessage) {
+                                    updateLastMessage(fullText);
+                                } else {
+                                    addMessage(fullText, 'assistant', true);
+                                }
+                            } else if (data.type === 'complete') {
+                                finalizeMessage(fullText);
+                                isStreaming = false;
+                                sendBtn.disabled = false;
+                                cancelBtn.disabled = true;
+                            }
+                        } catch (e) {
+                            console.error('JSON parse error:', e);
+                        }
+                    }
+                }
+            }
+        } catch (error) {
+            console.error('Stream error:', error);
+            addMessage('Error: ' + error.message, 'error');
+            isStreaming = false;
+            sendBtn.disabled = false;
+            cancelBtn.disabled = true;
+        }
+    }
+
+    async function cancelChat() {
+        if (!isStreaming || !currentThreadId) return;
+
+        try {
+            const response = await fetch('/chat/cancel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ thread_id: currentThreadId })
+            });
+            const result = await response.json();
+            if (result.status === 'cancelled') {
+                addMessage('[系统] 已取消当前运行，状态已保存，可按“恢复”继续', 'error');
+                isStreaming = false;
+                sendBtn.disabled = false;
+                cancelBtn.disabled = true;
+                resumeBtn.disabled = false;
+                finalizeMessage('[已中断]');
+            }
+        } catch (error) {
+            console.error('Cancel error:', error);
+        }
+    }
+
+    async function resumeChat() {
+        if (!currentThreadId) return;
+
+        resumeBtn.disabled = true;
+        cancelBtn.disabled = false;
+        isStreaming = true;
+
+        try {
+            // 先获取上次保存的 partial_output
+            const stateResp = await fetch(`/chat/state/${currentThreadId}`);
+            const stateData = await stateResp.json();
+            const lastPartial = stateData.state?.partial_output || '';
+
+            if (lastPartial) {
+                addMessage(`[恢复上次状态: ${lastPartial}]`, 'assistant');
+            }
+
+            const response = await fetch('/chat/resume', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ thread_id: currentThreadId, resume_value: true })
+            });
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let fullText = '';
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop();
+
+                for (const line of lines) {
+                    if (line.startsWith('data: ')) {
+                        const jsonStr = line.slice(6);
+                        try {
+                            const data = JSON.parse(jsonStr);
+                            if (data.type === 'token') {
+                                fullText += data.content;
+                                updateLastMessage(fullText);
+                            } else if (data.type === 'resumed') {
+                                finalizeMessage(fullText);
+                                isStreaming = false;
+                                sendBtn.disabled = false;
+                                cancelBtn.disabled = true;
+                                resumeBtn.disabled = true;
+                            }
+                        } catch (e) {
+                            console.error('JSON parse error:', e);
+                        }
+                    }
+                }
+            }
+        } catch (error) {
+            console.error('Resume error:', error);
+            isStreaming = false;
+            sendBtn.disabled = false;
+            cancelBtn.disabled = true;
+            resumeBtn.disabled = false;
+        }
+    }
+
+    sendBtn.onclick = startChat;
+    cancelBtn.onclick = cancelChat;
+    resumeBtn.onclick = resumeChat;
+    messageInput.onkeypress = (e) => { if (e.key === 'Enter') startChat(); };
+</script>
+</body>
+</html>
